@@ -107,6 +107,130 @@ class TestEndToEndFreightBidFeats(unittest.TestCase):
         summary = self.engine.journal.summary()
         self.assertEqual(summary.distinct_config_hashes, tuple(sorted([hash_v1, hash_v2])))
 
+    def test_mixed_window_batch_routes_lagging_waybills_to_old_window(self) -> None:
+        """a batch straddling two non-overlapping rule windows keeps each waybill on its own window."""
+        cur = self.engine.registry.current_edition()
+        # Split the year into an old and a new adjacent (non-overlapping) corridor window. The
+        # first publish replaces the bootstrap edition (overlap => deactivated); the second is
+        # adjacent, so both remain live, each covering its own half-open window.
+        old_pub = self.engine.publish_schema_edition(
+            SchemaPublishRequest(
+                edition_id="freight_schema_v4_legacy",
+                expected_revision=1,
+                valid_from_utc="2026-01-01T00:00:00Z",
+                valid_until_utc="2026-07-01T00:00:00Z",
+                corridor_bins=(0.0, 150.0, 450.0, 900.0, 1800.0, 4000.0),
+                tonnage_scale=30.0,
+                toll_multiplier=1.0,
+                ood_z_threshold=3.2,
+                allow_overlap_override=True,
+            )
+        )
+        self.assertEqual(old_pub["retired_editions"], [cur.edition_id])
+        old_hash = old_pub["config_hash"]
+        new_pub = self.engine.publish_schema_edition(
+            SchemaPublishRequest(
+                edition_id="freight_schema_v5_holiday",
+                expected_revision=2,
+                valid_from_utc="2026-07-01T00:00:00Z",
+                valid_until_utc="2027-01-01T00:00:00Z",
+                corridor_bins=(0.0, 200.0, 500.0, 1000.0, 3000.0),
+                tonnage_scale=32.0,
+                toll_multiplier=1.25,
+                ood_z_threshold=2.8,
+            )
+        )
+        new_hash = new_pub["config_hash"]
+        self.assertEqual(new_pub["overlap_conflicts"], [])
+
+        mixed = [
+            {
+                "sample_id": "LAG-1",
+                "lane_code": "SH-SZ-01",
+                "province_pair": "SH-GD",
+                "request_ts_utc": "2026-06-20T08:00:00Z",  # old window
+                "distance_km": 900.0,
+                "cargo_tons": 25.0,
+                "axle_count": 6,
+                "estimated_toll_yuan": 1100.0,
+            },
+            {
+                "sample_id": "CUR-1",
+                "lane_code": "SH-SZ-01",
+                "province_pair": "SH-GD",
+                "request_ts_utc": "2026-08-20T08:00:00Z",  # new window
+                "distance_km": 900.0,
+                "cargo_tons": 25.0,
+                "axle_count": 6,
+                "estimated_toll_yuan": 1100.0,
+            },
+        ]
+        out = self.engine.assemble_bid_requests("REQ-MIXED-WINDOW", mixed, pad_to_batch=4)
+        policy = out["routing_policy"]
+        self.assertEqual(policy["mode"], "PER_SAMPLE_WINDOW")
+        self.assertEqual(policy["decision"], "MIXED_WINDOW_PER_SAMPLE")
+        receipt = {r["sample_id"]: r for r in out["routing_receipt"]}
+        self.assertEqual(receipt["LAG-1"]["edition_id"], "freight_schema_v4_legacy")
+        self.assertEqual(receipt["LAG-1"]["config_hash"], old_hash)
+        self.assertEqual(receipt["LAG-1"]["rule_window"]["valid_until_utc"], "2026-07-01T00:00:00Z")
+        self.assertEqual(receipt["CUR-1"]["edition_id"], "freight_schema_v5_holiday")
+        self.assertEqual(receipt["CUR-1"]["config_hash"], new_hash)
+
+        lag_row = next(r for r in out["frame"]["rows"] if r["sample_id"] == "LAG-1")
+        cur_row = next(r for r in out["frame"]["rows"] if r["sample_id"] == "CUR-1")
+        # lagging waybill keeps the old (1.0) toll multiplier, not the holiday 1.25
+        self.assertEqual(lag_row["config_hash"], old_hash)
+        self.assertEqual(cur_row["config_hash"], new_hash)
+        self.assertAlmostEqual(lag_row["feature_vector"][3], 1100.0 / 900.0, places=6)
+        self.assertAlmostEqual(cur_row["feature_vector"][3], (1100.0 * 1.25) / 900.0, places=6)
+        self.assertTrue(out["frame"]["edition_per_sample"])
+
+    def test_overlapping_republish_never_hits_two_versions_at_one_instant(self) -> None:
+        """an overlapping override publish retires the replaced version, so one instant maps to one rule."""
+        cur = self.engine.registry.current_edition()
+        pub = self.engine.publish_schema_edition(
+            SchemaPublishRequest(
+                edition_id="freight_schema_v4_holiday",
+                expected_revision=1,
+                valid_from_utc="2026-07-01T00:00:00Z",
+                valid_until_utc="2027-01-01T00:00:00Z",
+                corridor_bins=(0.0, 200.0, 500.0, 1000.0, 3000.0),
+                tonnage_scale=32.0,
+                toll_multiplier=1.25,
+                ood_z_threshold=2.8,
+                allow_overlap_override=True,
+            )
+        )
+        self.assertEqual(pub["retired_editions"], [cur.edition_id])
+        for instant in ("2026-08-01T00:00:00Z", "2026-12-31T23:59:59Z"):
+            chosen, reason = self.engine.registry.resolve_routing_edition(instant)
+            self.assertEqual((chosen.edition_id, reason), ("freight_schema_v4_holiday", "WINDOW_MATCH"))
+        editions = {ed.edition_id: ed for ed in self.engine.registry.list_editions()}
+        self.assertFalse(editions[cur.edition_id].is_active)
+        self.assertTrue(editions["freight_schema_v4_holiday"].is_active)
+
+    def test_retried_request_does_not_double_book_journal(self) -> None:
+        """reassembling the identical request produces one journal booking while reusing the frame."""
+        snap = [
+            {
+                "sample_id": "RETRY-E2E",
+                "lane_code": "SH-SZ-01",
+                "province_pair": "SH-GD",
+                "request_ts_utc": "2026-06-15T08:00:00Z",
+                "distance_km": 700.0,
+                "cargo_tons": 22.0,
+                "axle_count": 6,
+                "estimated_toll_yuan": 840.0,
+            }
+        ]
+        first = self.engine.assemble_bid_requests("REQ-RETRY", snap)
+        retry = self.engine.assemble_bid_requests("REQ-RETRY", snap)
+        self.assertEqual(first["frame"]["frame_digest"], retry["frame"]["frame_digest"])
+        self.assertFalse(first["journal_entry"]["deduplicated"])
+        self.assertTrue(retry["journal_entry"]["deduplicated"])
+        self.assertEqual(first["journal_entry"]["audit_id"], retry["journal_entry"]["audit_id"])
+        self.assertEqual(self.engine.journal.summary().total_frames, 1)
+
     def test_cli_demo_returns_valid_json(self) -> None:
         proc = subprocess.run(
             [sys.executable, "-m", "freight_bid_feats.cli", "demo"],
@@ -184,6 +308,55 @@ class TestEndToEndFreightBidFeats(unittest.TestCase):
             daemon.shutdown()
             daemon.server_close()
             thread.join(timeout=2)
+
+    def test_http_assemble_accepts_route_windows_and_returns_receipt(self) -> None:
+        daemon = create_server(host="127.0.0.1", port=0, db_path=self.db_path, config_path=self.cfg_path)
+        port = daemon.server_address[1]
+        thread = threading.Thread(target=daemon.serve_forever, daemon=True)
+        thread.start()
+        try:
+            req_body = json.dumps(
+                {
+                    "request_id": "HTTP-ROUTE",
+                    "route_windows": True,
+                    "requests": [
+                        {
+                            "sample_id": "HTTP-R1",
+                            "lane_code": "SH-SZ-01",
+                            "province_pair": "SH-GD",
+                            "request_ts_utc": "2026-06-15T08:00:00Z",
+                            "distance_km": 900.0,
+                            "cargo_tons": 25.0,
+                            "axle_count": 6,
+                            "estimated_toll_yuan": 1100.0,
+                        }
+                    ],
+                }
+            ).encode("utf-8")
+            post_req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/v1/features/assemble",
+                data=req_body,
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(post_req, timeout=3) as resp:
+                assembled = json.loads(resp.read().decode("utf-8"))
+                self.assertEqual(assembled["routing_policy"]["mode"], "PER_SAMPLE_WINDOW")
+                self.assertEqual(assembled["routing_receipt"][0]["sample_id"], "HTTP-R1")
+                self.assertIn("rule_window", assembled["routing_receipt"][0])
+                self.assertEqual(assembled["frame"]["rows"][0]["routing_reason"], "WINDOW_MATCH")
+        finally:
+            daemon.shutdown()
+            daemon.server_close()
+            thread.join(timeout=2)
+
+    def test_empty_batch_receipt_is_explicit(self) -> None:
+        """an empty batch still returns EMPTY_BATCH plus an empty routing receipt, no crash."""
+        out = self.engine.assemble_bid_requests("REQ-EMPTY-ROUTE", [])
+        self.assertEqual(out["frame"]["status_code"], "EMPTY_BATCH")
+        self.assertEqual(out["routing_receipt"], [])
+        self.assertEqual(out["routing_policy"]["mode"], "BATCH_UNIFORM")
+        self.assertEqual(self.engine.journal.summary().total_frames, 1)
 
     def test_http_server_rejects_stale_cas_publish_with_409(self) -> None:
         daemon = create_server(host="127.0.0.1", port=0, db_path=self.db_path, config_path=self.cfg_path)

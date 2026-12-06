@@ -118,6 +118,77 @@ class TestHaulSchemaRegistry(unittest.TestCase):
         self.assertTrue(self.snap_path.is_file())
         self.assertEqual(self.storage.wal_mode_status(), "wal")
 
+    def test_overlap_override_deactivates_replaced_edition(self) -> None:
+        """republishing with overlap override retires the superseded version so one instant maps to one rule."""
+        self.service.publish_edition(self._base_req("ed_old", 0))
+        res = self.service.publish_edition(
+            SchemaPublishRequest(
+                edition_id="ed_new",
+                expected_revision=1,
+                valid_from_utc="2026-04-01T00:00:00Z",
+                valid_until_utc="2026-10-01T00:00:00Z",
+                corridor_bins=(0.0, 200.0, 600.0, 1500.0),
+                tonnage_scale=30.0,
+                toll_multiplier=1.25,
+                allow_overlap_override=True,
+            )
+        )
+        self.assertEqual(res["overlap_conflicts"], ["ed_old"])
+        self.assertEqual(res["retired_editions"], ["ed_old"])
+        editions = {ed.edition_id: ed for ed in self.service.list_editions()}
+        self.assertFalse(editions["ed_old"].is_active)
+        self.assertTrue(editions["ed_new"].is_active)
+        # zero live matches at the overlap instant => now uniquely resolves to the new edition
+        chosen, reason = self.service.resolve_routing_edition("2026-05-01T00:00:00Z")
+        self.assertEqual(chosen.edition_id, "ed_new")
+        self.assertEqual(reason, "WINDOW_MATCH")
+        self.assertEqual(self.service.edition_at("2026-05-01T00:00:00Z").edition_id, "ed_new")
+
+    def test_routing_rules_for_match_gap_and_clamp(self) -> None:
+        """routing adjudicates half-open match, interior gap and pre-earliest clamp deterministically."""
+        self.service.publish_edition(self._base_req("ed_a", 0))
+        self.service.publish_edition(
+            SchemaPublishRequest(
+                edition_id="ed_b",
+                expected_revision=1,
+                valid_from_utc="2026-08-01T00:00:00Z",
+                valid_until_utc="2027-01-01T00:00:00Z",
+                corridor_bins=(0.0, 250.0, 700.0, 1800.0),
+                tonnage_scale=32.0,
+                toll_multiplier=1.1,
+            )
+        )
+        chosen, reason = self.service.resolve_routing_edition("2026-03-01T00:00:00Z")
+        self.assertEqual((chosen.edition_id, reason), ("ed_a", "WINDOW_MATCH"))
+        # July sits between ed_a (ends 07-01) and ed_b (starts 08-01): bridges to prior window
+        chosen, reason = self.service.resolve_routing_edition("2026-07-15T00:00:00Z")
+        self.assertEqual((chosen.edition_id, reason), ("ed_a", "GAP_BRIDGED_TO_PRIOR_WINDOW"))
+        chosen, reason = self.service.resolve_routing_edition("2025-06-01T00:00:00Z")
+        self.assertEqual((chosen.edition_id, reason), ("ed_a", "GAP_BEFORE_EARLIEST_CLAMPED"))
+
+    def test_rollback_deactivates_overlapping_edition(self) -> None:
+        """rolling back to a prior version deactivates the currently covering version to avoid double hits."""
+        self.service.publish_edition(self._base_req("ed_back", 0))
+        self.service.publish_edition(
+            SchemaPublishRequest(
+                edition_id="ed_mutated",
+                expected_revision=1,
+                valid_from_utc="2026-05-01T00:00:00Z",
+                valid_until_utc="2027-01-01T00:00:00Z",
+                corridor_bins=(0.0, 200.0, 600.0, 1500.0),
+                tonnage_scale=30.0,
+                toll_multiplier=1.2,
+                allow_overlap_override=True,
+            )
+        )
+        self.service.rollback_to_edition("ed_back", expected_revision=2)
+        editions = {ed.edition_id: ed for ed in self.service.list_editions()}
+        self.assertTrue(editions["ed_back"].is_active)
+        self.assertFalse(editions["ed_mutated"].is_active)
+        self.assertEqual(self.service.last_rollback_retired_editions(), ["ed_mutated"])
+        chosen, reason = self.service.resolve_routing_edition("2026-05-15T00:00:00Z")
+        self.assertEqual((chosen.edition_id, reason), ("ed_back", "WINDOW_MATCH"))
+
 
 if __name__ == "__main__":
     unittest.main()

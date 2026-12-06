@@ -135,11 +135,13 @@ class FreightRequestHandler(BaseHTTPRequestHandler):
         requests = payload.get("requests", [])
         pad_to = payload.get("pad_to_batch")
         instant_utc = payload.get("instant_utc")
+        route_windows = bool(payload.get("route_windows", False))
         res = self.engine.assemble_bid_requests(
             request_id=request_id,
             raw_snapshots=requests,
             pad_to_batch=int(pad_to) if pad_to is not None else None,
             instant_utc=str(instant_utc) if instant_utc else None,
+            route_windows=route_windows,
         )
         return HTTPStatus.OK, res
 

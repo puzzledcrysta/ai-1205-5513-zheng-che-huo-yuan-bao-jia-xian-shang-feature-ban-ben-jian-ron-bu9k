@@ -6,18 +6,25 @@ from dataclasses import dataclass
 from typing import Any
 
 from freight_bid_feats.cold_lane_fallback.contracts import FallbackResolution
+from freight_bid_feats.haul_schema_registry.contracts import FeatureSchemaEdition
 from freight_bid_feats.lane_feature_bridge.contracts import BridgedCorridorFeatures
 from freight_bid_feats.trip_leakage_shield.contracts import LeakageCheckReport
 
 
 @dataclass(frozen=True)
 class AssemblerInputItem:
-    """Normalized per-sample inputs fed into frame packing."""
+    """Normalized per-sample inputs fed into frame packing.
+
+    ``routed_edition`` lets a single mixed-window batch carry a distinct rule window per
+    sample; when unset the frame-level edition applies (batch-uniform routing).
+    """
 
     bridged: BridgedCorridorFeatures
     leakage: LeakageCheckReport
     fallback: FallbackResolution
     is_padding: bool = False
+    routed_edition: FeatureSchemaEdition | None = None
+    routing_reason: str = "FRAME_EDITION"
 
 
 @dataclass(frozen=True)
@@ -32,6 +39,10 @@ class AssembledSampleRow:
     ood_rejected: bool
     resolved_scope: str
     config_hash: str
+    edition_id: str = ""
+    rule_window_from_utc: str = ""
+    rule_window_until_utc: str = ""
+    routing_reason: str = "FRAME_EDITION"
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -43,6 +54,12 @@ class AssembledSampleRow:
             "ood_rejected": self.ood_rejected,
             "resolved_scope": self.resolved_scope,
             "config_hash": self.config_hash,
+            "edition_id": self.edition_id,
+            "rule_window": {
+                "valid_from_utc": self.rule_window_from_utc,
+                "valid_until_utc": self.rule_window_until_utc,
+            },
+            "routing_reason": self.routing_reason,
         }
 
 
@@ -62,6 +79,8 @@ class AssembledBidFrame:
     rows: tuple[AssembledSampleRow, ...]
     frame_digest: str
     cache_hit: bool
+    edition_per_sample: bool = False
+    routing_summary: dict[str, int] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -74,6 +93,8 @@ class AssembledBidFrame:
             "all_missing_count": self.all_missing_count,
             "fallback_count": self.fallback_count,
             "leakage_rejected_count": self.leakage_rejected_count,
+            "edition_per_sample": self.edition_per_sample,
+            "routing_summary": dict(self.routing_summary or {}),
             "rows": [r.to_dict() for r in self.rows],
             "frame_digest": self.frame_digest,
             "cache_hit": self.cache_hit,

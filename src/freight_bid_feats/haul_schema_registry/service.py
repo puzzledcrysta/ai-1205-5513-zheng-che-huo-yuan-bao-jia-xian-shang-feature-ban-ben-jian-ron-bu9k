@@ -40,17 +40,24 @@ class HaulSchemaRegistryService:
     def publish_edition(self, req: SchemaPublishRequest) -> dict[str, object]:
         edition, overlap_conflicts = self._repo.publish_with_cas(req)
         self._notify_listeners(edition)
+        diagnostics = self._repo.last_publish_diagnostics()
         return {
             "edition": edition,
             "overlap_conflicts": overlap_conflicts,
+            "retired_editions": diagnostics.get("retired_editions", []),
             "config_hash": edition.config_hash,
             "revision_num": edition.revision_num,
         }
 
     def rollback_to_edition(self, edition_id: str, expected_revision: int) -> FeatureSchemaEdition:
-        edition = self._repo.activate_existing(edition_id=edition_id, expected_revision=expected_revision)
+        edition, retired = self._repo.activate_existing(edition_id=edition_id, expected_revision=expected_revision)
         self._notify_listeners(edition)
+        self._last_retired = retired
         return edition
+
+    def last_rollback_retired_editions(self) -> list[str]:
+        """Editions deactivated by the most recent rollback."""
+        return list(getattr(self, "_last_retired", []))
 
     def current_edition(self) -> FeatureSchemaEdition:
         return self._repo.get_active_edition()
@@ -60,6 +67,10 @@ class HaulSchemaRegistryService:
 
     def edition_at(self, instant_utc: str) -> FeatureSchemaEdition:
         return self._repo.find_edition_for_instant(instant_utc)
+
+    def resolve_routing_edition(self, instant_utc: str) -> tuple[FeatureSchemaEdition, str]:
+        """Adjudicate which rule window governs a UTC instant (mixed-window routing boundary)."""
+        return self._repo.resolve_routing_edition(instant_utc)
 
     def list_editions(self) -> list[FeatureSchemaEdition]:
         return self._repo.list_all()

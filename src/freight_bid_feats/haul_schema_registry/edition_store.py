@@ -90,6 +90,9 @@ class SchemaEditionRepository:
             raise FreightDomainError("NO_ACTIVE_SCHEMA", f"Cursor references missing edition: {cursor.active_edition_id}")
         return self._row_to_edition(row)
 
+    def _active_editions(self) -> list[FeatureSchemaEdition]:
+        return [ed for ed in self.list_all() if ed.is_active]
+
     def find_edition_for_instant(self, instant_utc: str) -> FeatureSchemaEdition:
         """Select the unique active edition whose half-open UTC window [from, until) contains instant_utc."""
         target_iso = format_utc_timestamp(parse_utc_timestamp(instant_utc))
@@ -111,8 +114,61 @@ class SchemaEditionRepository:
             )
         return matches[0]
 
+    def resolve_routing_edition(self, instant_utc: str) -> tuple[FeatureSchemaEdition, str]:
+        """Adjudicate the mixed-window routing boundary for a single instant.
+
+        Returns the edition that governs the instant plus a machine-readable routing reason.
+        Policy (deterministic, independent of batch neighbours):
+
+        - ``WINDOW_MATCH``: exactly one active half-open window contains the instant.
+        - ``OVERLAP_RESOLVED_NEWEST_WINDOW``: defensively resolves legacy/ambiguous overlap by
+          choosing the active edition with the latest ``valid_from_utc`` (then revision/edition id).
+          New publications deactivate replaced versions, so this is only a corruption guard.
+        - ``GAP_BEFORE_EARLIEST_CLAMPED``: instant predates every active window -> earliest window.
+        - ``GAP_BRIDGED_TO_PRIOR_WINDOW``: interior gap -> most recent window that already started
+          (keeps lagging waybills on their preceding rule window).
+        - ``GAP_BRIDGED_TO_NEXT_WINDOW``: no preceding window -> earliest window.
+
+        Keeping the instant -> edition mapping per sample (instead of forcing the whole batch onto
+        the current edition) prevents lagging waybills from being charged a newer holiday toll
+        multiplier, while still exposing each sample's resolved rule window to downstream.
+        """
+        target_iso = format_utc_timestamp(parse_utc_timestamp(instant_utc))
+        point = parse_utc_timestamp(target_iso)
+        active = self._active_editions()
+        if not active:
+            raise FreightDomainError("NO_ACTIVE_SCHEMA", "No active schema edition is available for routing")
+
+        matches = [ed for ed in active if ed.window.contains(target_iso)]
+        if len(matches) == 1:
+            return matches[0], "WINDOW_MATCH"
+        if len(matches) > 1:
+            chosen = max(
+                matches,
+                key=lambda ed: (ed.window.start_dt(), ed.revision_num, ed.edition_id),
+            )
+            return chosen, "OVERLAP_RESOLVED_NEWEST_WINDOW"
+
+        earliest = min(active, key=lambda ed: (ed.window.start_dt(), ed.edition_id))
+        if point < earliest.window.start_dt():
+            return earliest, "GAP_BEFORE_EARLIEST_CLAMPED"
+        preceding = [ed for ed in active if ed.window.start_dt() <= point]
+        if preceding:
+            chosen = max(
+                preceding,
+                key=lambda ed: (ed.window.start_dt(), ed.revision_num, ed.edition_id),
+            )
+            return chosen, "GAP_BRIDGED_TO_PRIOR_WINDOW"
+        return earliest, "GAP_BRIDGED_TO_NEXT_WINDOW"
+
     def publish_with_cas(self, req: SchemaPublishRequest) -> tuple[FeatureSchemaEdition, list[str]]:
-        """Publish new or updated schema edition enforcing  half-open overlap &  CAS lock."""
+        """Publish new or updated schema edition enforcing  half-open overlap &  CAS lock.
+
+        Any previously active edition whose half-open window intersects the newly published
+        window is a replaced version and is deactivated in the same transaction, so a single
+        UTC instant can never resolve to two live rule versions. Non-overlapping historical
+        windows stay active for point-in-time replay of lagging waybills.
+        """
         self._validate_bins(req.corridor_bins)
         norm_from = format_utc_timestamp(parse_utc_timestamp(req.valid_from_utc))
         norm_until = format_utc_timestamp(parse_utc_timestamp(req.valid_until_utc))
@@ -120,6 +176,7 @@ class SchemaEditionRepository:
         config_hash = req.compute_config_hash()
         now_iso = _utc_now_iso()
         overlap_conflicts: list[str] = []
+        retired_editions: list[str] = []
 
         with self._storage.write_tx() as conn:
             cursor_row = conn.execute("SELECT * FROM schema_cursor WHERE singleton_id = 1").fetchone()
@@ -148,6 +205,21 @@ class SchemaEditionRepository:
                     f"Effective window [{norm_from}, {norm_until}) overlaps existing editions: {overlap_conflicts}",
                     {"conflicting_editions": overlap_conflicts},
                 )
+
+            # Replaced versions must not stay active alongside the new rule window.
+            for replaced_id in overlap_conflicts:
+                conn.execute(
+                    "UPDATE schema_editions SET is_active = 0, updated_at_utc = ? WHERE edition_id = ?",
+                    (now_iso, replaced_id),
+                )
+                retired_editions.append(replaced_id)
+            # Re-publishing the same edition_id replaces its previous spec entirely.
+            prior_same = conn.execute(
+                "SELECT is_active FROM schema_editions WHERE edition_id = ?",
+                (req.edition_id,),
+            ).fetchone()
+            if prior_same is not None and int(prior_same["is_active"]) == 1:
+                retired_editions.append(req.edition_id)
 
             next_rev = current_rev + 1
             spec_payload = {
@@ -199,11 +271,30 @@ class SchemaEditionRepository:
 
         edition = self.get_active_edition()
         self._flush_snapshot_if_configured()
+        self._last_overlap_conflicts = overlap_conflicts
+        self._last_retired_editions = retired_editions
         return edition, overlap_conflicts
 
-    def activate_existing(self, edition_id: str, expected_revision: int) -> FeatureSchemaEdition:
-        """Switch active pointer back to an existing edition under CAS optimistic locking."""
+    def last_publish_diagnostics(self) -> dict[str, list[str]]:
+        """Expose overlap conflicts and replaced (deactivated) editions of the most recent publish."""
+        return {
+            "overlap_conflicts": list(getattr(self, "_last_overlap_conflicts", [])),
+            "retired_editions": list(getattr(self, "_last_retired_editions", [])),
+        }
+
+    def last_retired_editions(self) -> list[str]:
+        """Editions deactivated by the most recent publish or rollback (replaced versions)."""
+        return list(getattr(self, "_last_retired_editions", []))
+
+    def activate_existing(self, edition_id: str, expected_revision: int) -> tuple[FeatureSchemaEdition, list[str]]:
+        """Switch active pointer back to an existing edition under CAS optimistic locking.
+
+        A rollback re-activates the target window, so every currently active edition whose
+        half-open window overlaps the restored one is deactivated in the same transaction.
+        This keeps at most one live version per UTC instant after a rollback as well.
+        """
         now_iso = _utc_now_iso()
+        retired_editions: list[str] = []
         with self._storage.write_tx() as conn:
             cursor_row = conn.execute("SELECT * FROM schema_cursor WHERE singleton_id = 1").fetchone()
             current_rev = int(cursor_row["revision_num"]) if cursor_row is not None else 0
@@ -219,6 +310,19 @@ class SchemaEditionRepository:
             ).fetchone()
             if target is None:
                 raise FreightDomainError("EDITION_NOT_FOUND", f"Unknown edition_id: {edition_id}")
+            target_edition = self._row_to_edition(target)
+            other_rows = conn.execute(
+                "SELECT * FROM schema_editions WHERE edition_id != ? AND is_active = 1",
+                (edition_id,),
+            ).fetchall()
+            for row in other_rows:
+                other = self._row_to_edition(row)
+                if target_edition.window.overlaps(other.window):
+                    conn.execute(
+                        "UPDATE schema_editions SET is_active = 0, updated_at_utc = ? WHERE edition_id = ?",
+                        (now_iso, other.edition_id),
+                    )
+                    retired_editions.append(other.edition_id)
             next_rev = current_rev + 1
             conn.execute(
                 "UPDATE schema_editions SET is_active = 1, revision_num = ?, updated_at_utc = ? WHERE edition_id = ?",
@@ -234,7 +338,8 @@ class SchemaEditionRepository:
             )
         edition = self.get_active_edition()
         self._flush_snapshot_if_configured()
-        return edition
+        self._last_retired_editions = retired_editions
+        return edition, retired_editions
 
     def _flush_snapshot_if_configured(self) -> None:
         if self._snapshot_path is None:

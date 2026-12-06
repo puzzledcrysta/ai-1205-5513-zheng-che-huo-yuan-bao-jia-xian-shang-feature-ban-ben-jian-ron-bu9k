@@ -20,6 +20,7 @@ class HaulJournalEntry:
     leakage_rejected: int
     status_code: str
     created_at_utc: str
+    deduplicated: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -33,6 +34,7 @@ class HaulJournalEntry:
             "leakage_rejected": self.leakage_rejected,
             "status_code": self.status_code,
             "created_at_utc": self.created_at_utc,
+            "deduplicated": self.deduplicated,
         }
 
 

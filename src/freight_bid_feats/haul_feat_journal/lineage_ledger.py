@@ -24,9 +24,37 @@ class HaulLineageLedger:
         self._storage = storage
 
     def append_frame(self, frame: AssembledBidFrame) -> HaulJournalEntry:
+        """Append the frame audit record, idempotently keyed by (request_id, frame_digest).
+
+        A retried request that reproduces the same frame digest returns the existing audit
+        entry (``deduplicated=True``) instead of inserting a second ledger row, so a waybill
+        retry never double-books.
+        """
         created_at = _now_utc_z()
         payload_text = json.dumps(frame.to_dict(), sort_keys=True, ensure_ascii=False)
         with self._storage.write_tx() as conn:
+            existing = conn.execute(
+                """
+                SELECT audit_id, created_at_utc FROM haul_audit_log
+                WHERE request_id = ? AND frame_digest = ?
+                ORDER BY audit_id ASC LIMIT 1
+                """,
+                (frame.request_id, frame.frame_digest),
+            ).fetchone()
+            if existing is not None:
+                return HaulJournalEntry(
+                    audit_id=int(existing["audit_id"]),
+                    request_id=frame.request_id,
+                    edition_id=frame.edition_id,
+                    config_hash=frame.config_hash,
+                    frame_digest=frame.frame_digest,
+                    batch_size=frame.valid_sample_count,
+                    fallback_count=frame.fallback_count,
+                    leakage_rejected=frame.leakage_rejected_count,
+                    status_code=frame.status_code,
+                    created_at_utc=str(existing["created_at_utc"]),
+                    deduplicated=True,
+                )
             cursor = conn.execute(
                 """
                 INSERT INTO haul_audit_log (
@@ -60,6 +88,7 @@ class HaulLineageLedger:
             leakage_rejected=frame.leakage_rejected_count,
             status_code=frame.status_code,
             created_at_utc=created_at,
+            deduplicated=False,
         )
 
     def fetch_recent(self, limit: int = 20, config_hash: str | None = None) -> list[HaulJournalEntry]:

@@ -12,6 +12,8 @@
 - **数值稳定漂移监控 (`toll_drift_detector`)**：基于 Welford 单趟方差与偏移免疫算法（`1e5` 偏移及常数特征零除保护）与平滑 PSI 监控路桥费分布漂移。
 - **多级冷启与 OOD 兜底 (`cold_lane_fallback`)**：按 `lane -> province_pair -> global` 层级回退，结合温度缩放置信度校准与 OOD 拒识门限。
 - **批不变特征帧装配 (`bid_feature_assembler`)**：处理空批/全缺失/部分缺失三态安全，保证 `batch=1` 与 `batch=8` 动态补齐输出严格一致。
+- **混时窗逐单路由与回执窗口 (`haul_schema_registry` + `FreightFeatureEngine`)**：按单条 `request_ts_utc` 裁定规则窗口（半开命中 / 空洞桥接 / 重叠取最新）；批内跨新旧窗口时逐单路由，其余统一当前版本，回执逐单交代规则窗口。发版/回滚在同一事务内失效被替代版本（`retired_editions`），同一时刻最多命中一个版本。
+- **重试幂等 (`haul_feat_journal`)**：`(request_id, frame_digest)` 唯一键，同一运单重试返回既有 `audit_id`（`deduplicated=True`）不重复落账。
 - **SQLite WAL 血缘审计 (`haul_feat_journal`)**：记录每次装配帧摘要、`config_hash`、回退计数与穿越拦截次数。
 
 ## 快速运行

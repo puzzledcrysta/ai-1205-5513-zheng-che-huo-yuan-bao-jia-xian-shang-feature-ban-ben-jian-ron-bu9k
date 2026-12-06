@@ -137,6 +137,18 @@ class FreightSqliteStorage:
                 )
                 """
             )
+            # Idempotency guard: a retried (request_id, frame_digest) must not double-book.
+            # Legacy databases may already contain duplicates; keep the app-level guard as the
+            # primary defense and skip the index if it cannot be created on dirty data.
+            try:
+                conn.execute(
+                    """
+                    CREATE UNIQUE INDEX IF NOT EXISTS ux_haul_audit_request_digest
+                    ON haul_audit_log (request_id, frame_digest)
+                    """
+                )
+            except sqlite3.IntegrityError:
+                pass
 
     @contextmanager
     def read_conn(self) -> Iterator[sqlite3.Connection]:

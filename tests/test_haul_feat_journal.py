@@ -14,7 +14,14 @@ from freight_bid_feats.core.freight_store import FreightSqliteStorage
 from freight_bid_feats.haul_feat_journal import HaulFeatJournalService
 
 
-def _fake_frame(req_id: str, edition_id: str, cfg_hash: str, fb: int = 0, lk: int = 0) -> AssembledBidFrame:
+def _fake_frame(
+    req_id: str,
+    edition_id: str,
+    cfg_hash: str,
+    fb: int = 0,
+    lk: int = 0,
+    digest: str | None = None,
+) -> AssembledBidFrame:
     row = AssembledSampleRow(
         sample_id="S1",
         feature_vector=(0.2, 0.3, 0.4, 1.1, 1.0, 4.5),
@@ -36,7 +43,7 @@ def _fake_frame(req_id: str, edition_id: str, cfg_hash: str, fb: int = 0, lk: in
         fallback_count=fb,
         leakage_rejected_count=lk,
         rows=(row,),
-        frame_digest=f"digest_{req_id}",
+        frame_digest=digest or f"digest_{req_id}_{cfg_hash}",
         cache_hit=False,
     )
 
@@ -91,6 +98,25 @@ class TestHaulFeatJournal(unittest.TestCase):
         entries = reopened.recent_entries(limit=5)
         self.assertEqual(len(entries), 1)
         self.assertEqual(entries[0].request_id, "PERSIST-1")
+
+    def test_retry_same_request_digest_is_not_double_booked(self) -> None:
+        """replaying an identical frame (same request_id + frame_digest) returns the original audit row."""
+        first = self.journal.record_frame(_fake_frame("RETRY-1", "ed1", "hash1", fb=1))
+        second = self.journal.record_frame(_fake_frame("RETRY-1", "ed1", "hash1", fb=1))
+        self.assertFalse(first.deduplicated)
+        self.assertTrue(second.deduplicated)
+        self.assertEqual(second.audit_id, first.audit_id)
+        self.assertEqual(self.journal.summary().total_frames, 1)
+        self.assertEqual(self.journal.summary().total_fallbacks, 1)
+        entries = self.journal.recent_entries(limit=10)
+        self.assertEqual(len(entries), 1)
+
+    def test_distinct_request_or_digest_books_separately(self) -> None:
+        """different request_id or different frame digest are genuinely new bookings."""
+        self.journal.record_frame(_fake_frame("R-A", "ed1", "hash1"))
+        self.journal.record_frame(_fake_frame("R-B", "ed1", "hash1"))
+        self.journal.record_frame(_fake_frame("R-A", "ed2", "hash2"))
+        self.assertEqual(self.journal.summary().total_frames, 3)
 
 
 if __name__ == "__main__":

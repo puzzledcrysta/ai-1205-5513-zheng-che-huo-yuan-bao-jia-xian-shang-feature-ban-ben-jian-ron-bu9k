@@ -176,6 +176,7 @@ class FreightFeatureEngine:
         return {
             "edition": edition.to_dict(),
             "overlap_conflicts": res["overlap_conflicts"],
+            "retired_editions": res.get("retired_editions", []),
             "config_hash": edition.config_hash,
             "revision_num": edition.revision_num,
         }
@@ -186,18 +187,66 @@ class FreightFeatureEngine:
         raw_snapshots: Sequence[dict[str, Any]],
         pad_to_batch: int | None = None,
         instant_utc: str | None = None,
+        route_windows: bool = False,
     ) -> dict[str, Any]:
-        edition = (
+        """Assemble a bid feature frame, adjudicating mixed rule windows per waybill.
+
+        Routing boundary policy:
+
+        - ``instant_utc`` supplied: the whole batch is pinned to that instant's edition
+          (explicit batch-uniform replay).
+        - ``route_windows=True``: every sample is routed by its own ``request_ts_utc`` into the
+          half-open rule window that covered it, so lagging waybills keep their old holiday
+          multipliers even when the current edition has moved on.
+        - default: auto-adjudicate. A batch whose samples resolve to >= 2 distinct active
+          editions is treated as a mixed-window batch and routed per sample; otherwise the
+          batch stays uniform on the current edition (preserving downstream alignment).
+
+        The returned receipt always reports each sample's resolved rule window, edition and
+        routing reason.
+        """
+        snapshots = [LegacyHaulSnapshot.from_dict(item) for item in raw_snapshots]
+        frame_edition = (
             self.registry.edition_at(instant_utc)
             if instant_utc
             else self.registry.current_edition()
         )
-        snapshots = [LegacyHaulSnapshot.from_dict(item) for item in raw_snapshots]
+
+        # Decide per-sample rule window routing without depending on batch neighbours.
+        sample_editions: list[FeatureSchemaEdition] = []
+        sample_reasons: list[str] = []
+        for snap in snapshots:
+            resolved, reason = self.registry.resolve_routing_edition(snap.request_ts_utc)
+            sample_editions.append(resolved)
+            sample_reasons.append(reason)
+
+        if instant_utc is not None:
+            use_per_sample = False
+            pin_reason = "BATCH_PINNED_INSTANT"
+        elif route_windows:
+            use_per_sample = True
+            pin_reason = "EXPLICIT_PER_SAMPLE_ROUTING"
+        else:
+            distinct_ids = {ed.edition_id for ed in sample_editions}
+            use_per_sample = len(distinct_ids) >= 2
+            pin_reason = (
+                "MIXED_WINDOW_PER_SAMPLE" if use_per_sample else "UNIFORM_CURRENT_EDITION"
+            )
+
         items: list[AssemblerInputItem] = []
         leakage_reports = []
         fallback_reports = []
+        routing_receipt: list[dict[str, Any]] = []
 
-        for snap in snapshots:
+        for idx, snap in enumerate(snapshots):
+            edition = sample_editions[idx] if use_per_sample else frame_edition
+            if use_per_sample:
+                routing_reason = sample_reasons[idx]
+            elif instant_utc is not None:
+                routing_reason = "BATCH_PINNED_INSTANT"
+            else:
+                routing_reason = "UNIFORM_CURRENT_EDITION"
+
             bridged = self.bridge.bridge_one(snap, edition)
             leak = self.leakage_shield.guard_sample(
                 sample_id=snap.sample_id,
@@ -214,14 +263,35 @@ class FreightFeatureEngine:
                 distance_km=snap.distance_km,
                 edition=edition,
             )
-            items.append(AssemblerInputItem(bridged=bridged, leakage=leak, fallback=fb))
+            items.append(
+                AssemblerInputItem(
+                    bridged=bridged,
+                    leakage=leak,
+                    fallback=fb,
+                    routed_edition=edition if use_per_sample else None,
+                    routing_reason=routing_reason,
+                )
+            )
             leakage_reports.append(leak.to_dict())
             fallback_reports.append(fb.to_dict())
+            routing_receipt.append(
+                {
+                    "sample_id": snap.sample_id,
+                    "request_ts_utc": snap.request_ts_utc,
+                    "edition_id": edition.edition_id,
+                    "config_hash": edition.config_hash,
+                    "rule_window": {
+                        "valid_from_utc": edition.window.valid_from_utc,
+                        "valid_until_utc": edition.window.valid_until_utc,
+                    },
+                    "routing_reason": routing_reason,
+                }
+            )
 
         frame: AssembledBidFrame = self.assembler.assemble_frame(
             request_id=request_id,
             items=items,
-            edition=edition,
+            edition=frame_edition,
             pad_to_batch=pad_to_batch,
         )
         journal_entry = self.journal.record_frame(frame)
@@ -229,6 +299,13 @@ class FreightFeatureEngine:
             "frame": frame.to_dict(),
             "leakage_reports": leakage_reports,
             "fallback_reports": fallback_reports,
+            "routing_receipt": routing_receipt,
+            "routing_policy": {
+                "mode": "PER_SAMPLE_WINDOW" if use_per_sample else "BATCH_UNIFORM",
+                "decision": pin_reason,
+                "frame_edition_id": frame_edition.edition_id,
+                "distinct_rule_windows": sorted({ed.edition_id for ed in sample_editions}),
+            },
             "journal_entry": journal_entry.to_dict(),
         }
 

@@ -134,6 +134,83 @@ class TestBidFeatureAssembler(unittest.TestCase):
         self.assertEqual(frame.valid_sample_count, 2)
         self.assertEqual(frame.all_missing_count, 1)
 
+    def test_mixed_window_rows_carry_their_own_rule_window(self) -> None:
+        """a mixed-window batch reports each sample's routed edition, config_hash and rule window."""
+        old_edition = FeatureSchemaEdition(
+            edition_id="ED-OLD",
+            revision_num=1,
+            window=SchemaWindow("2026-01-01T00:00:00Z", "2026-07-01T00:00:00Z"),
+            corridor_bins=(0.0, 200.0, 800.0, 2000.0),
+            tonnage_scale=30.0,
+            toll_multiplier=1.0,
+            ood_z_threshold=3.2,
+            feature_names=("norm_distance_km", "ton_km_density", "axle_load_ratio", "toll_per_km"),
+            config_hash="old_hash",
+            updated_at_utc="2026-01-01T00:00:00Z",
+        )
+        new_edition = FeatureSchemaEdition(
+            edition_id="ED-NEW",
+            revision_num=2,
+            window=SchemaWindow("2026-07-01T00:00:00Z", "2027-01-01T00:00:00Z"),
+            corridor_bins=(0.0, 200.0, 800.0, 2000.0),
+            tonnage_scale=30.0,
+            toll_multiplier=1.25,
+            ood_z_threshold=3.2,
+            feature_names=("norm_distance_km", "ton_km_density", "axle_load_ratio", "toll_per_km"),
+            config_hash="new_hash",
+            updated_at_utc="2026-07-01T00:00:00Z",
+        )
+        lagging = _sample_item("LAG", "old_hash")
+        current = _sample_item("CUR", "new_hash")
+        items = [
+            AssemblerInputItem(
+                bridged=lagging.bridged,
+                leakage=lagging.leakage,
+                fallback=lagging.fallback,
+                routed_edition=old_edition,
+                routing_reason="WINDOW_MATCH",
+            ),
+            AssemblerInputItem(
+                bridged=current.bridged,
+                leakage=current.leakage,
+                fallback=current.fallback,
+                routed_edition=new_edition,
+                routing_reason="WINDOW_MATCH",
+            ),
+        ]
+        frame = self.assembler.assemble_frame("REQ-MIXED", items, new_edition)
+        self.assertTrue(frame.edition_per_sample)
+        self.assertEqual(frame.routing_summary, {"WINDOW_MATCH": 2})
+        lag_row, cur_row = frame.rows
+        self.assertEqual(lag_row.config_hash, "old_hash")
+        self.assertEqual(lag_row.edition_id, "ED-OLD")
+        self.assertEqual(lag_row.rule_window_from_utc, "2026-01-01T00:00:00Z")
+        self.assertEqual(lag_row.rule_window_until_utc, "2026-07-01T00:00:00Z")
+        self.assertEqual(cur_row.config_hash, "new_hash")
+        payload = frame.to_dict()
+        self.assertEqual(payload["rows"][0]["rule_window"]["valid_from_utc"], "2026-01-01T00:00:00Z")
+        self.assertIn("edition_per_sample", payload)
+
+    def test_uniform_frame_keeps_digest_and_default_window(self) -> None:
+        """batch-uniform frames keep the per-row default rule window and frame-level digest semantics."""
+        item = _sample_item("UNI", "asm_hash_1")
+        frame = self.assembler.assemble_frame("REQ-UNI", [item], self.ed1)
+        self.assertFalse(frame.edition_per_sample)
+        self.assertEqual(frame.rows[0].routing_reason, "FRAME_EDITION")
+        self.assertEqual(frame.rows[0].rule_window_from_utc, "2026-01-01T00:00:00Z")
+        self.assertEqual(frame.rows[0].rule_window_until_utc, "2027-01-01T00:00:00Z")
+
+    def test_mixed_window_padding_does_not_leak_routing(self) -> None:
+        """padding slots in a mixed-window batch stay masked zeros and are excluded from the digest."""
+        item = _sample_item("ONE", "asm_hash_1")
+        frame = self.assembler.assemble_frame("REQ-MIXPAD", [item], self.ed1, pad_to_batch=4)
+        self.assertFalse(frame.edition_per_sample)
+        self.assertEqual(len(frame.rows), 4)
+        for pad in frame.rows[1:]:
+            self.assertTrue(pad.is_padding)
+            self.assertEqual(pad.validity_mask, (0, 0, 0, 0, 0, 0))
+            self.assertEqual(pad.routing_reason, "PADDING")
+
 
 if __name__ == "__main__":
     unittest.main()

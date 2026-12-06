@@ -34,6 +34,9 @@ class BidFramePacker:
         return False
 
     def _pack_single_item(self, item: AssemblerInputItem, edition: FeatureSchemaEdition) -> AssembledSampleRow:
+        # Per-sample rule window routing: mixed-window batches carry their own edition.
+        row_edition = item.routed_edition if item.routed_edition is not None else edition
+        routing_reason = item.routing_reason if item.routed_edition is not None else "FRAME_EDITION"
         if item.is_padding:
             zeros = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
             mask = (0, 0, 0, 0, 0, 0)
@@ -45,12 +48,16 @@ class BidFramePacker:
                 all_missing=True,
                 ood_rejected=False,
                 resolved_scope="PAD",
-                config_hash=edition.config_hash,
+                config_hash=row_edition.config_hash,
+                edition_id=row_edition.edition_id,
+                rule_window_from_utc=row_edition.window.valid_from_utc,
+                rule_window_until_utc=row_edition.window.valid_until_utc,
+                routing_reason="PADDING",
             )
 
         cache_key = canonical_digest(
             {
-                "config_hash": edition.config_hash,
+                "config_hash": row_edition.config_hash,
                 "sample_id": item.bridged.sample_id,
                 "norm_distance_km": item.bridged.norm_distance_km,
                 "ton_km_density": item.bridged.ton_km_density,
@@ -100,7 +107,11 @@ class BidFramePacker:
             all_missing=not observed_present,
             ood_rejected=item.fallback.ood_rejected,
             resolved_scope=item.fallback.resolved_scope,
-            config_hash=edition.config_hash,
+            config_hash=row_edition.config_hash,
+            edition_id=row_edition.edition_id,
+            rule_window_from_utc=row_edition.window.valid_from_utc,
+            rule_window_until_utc=row_edition.window.valid_until_utc,
+            routing_reason=routing_reason,
         )
         self._row_cache[cache_key] = row
         return row
@@ -112,7 +123,10 @@ class BidFramePacker:
         edition: FeatureSchemaEdition,
         pad_to_batch: int | None = None,
     ) -> AssembledBidFrame:
-        self.invalidate_for_hash(edition.config_hash)
+        # Invalidate against every rule window a batch touches, including per-sample routes.
+        touched_hashes = [edition.config_hash]
+        touched_hashes.extend(item.routed_edition.config_hash for item in items if item.routed_edition is not None)
+        self.invalidate_for_hash(touched_hashes[0])
 
         # explicit empty batch tri-state
         if not items:
@@ -130,6 +144,8 @@ class BidFramePacker:
                 rows=(),
                 frame_digest=empty_digest,
                 cache_hit=False,
+                edition_per_sample=False,
+                routing_summary={},
             )
 
         hits_before = self.cache_hits
@@ -139,11 +155,19 @@ class BidFramePacker:
         valid_cnt = 0
         pad_cnt = 0
         all_missing_cnt = 0
+        routing_summary: dict[str, int] = {}
+        edition_per_sample = False
 
         # each row is computed independently of batch neighbors or padding length
         for item in items:
             row = self._pack_single_item(item, edition)
             packed_rows.append(row)
+            if item.routed_edition is not None:
+                edition_per_sample = True
+                effective_reason = item.routing_reason
+            else:
+                effective_reason = "FRAME_EDITION"
+            routing_summary[effective_reason] = routing_summary.get(effective_reason, 0) + 1
             if row.is_padding:
                 pad_cnt += 1
             else:
@@ -169,6 +193,10 @@ class BidFramePacker:
                         ood_rejected=False,
                         resolved_scope="PAD",
                         config_hash=edition.config_hash,
+                        edition_id=edition.edition_id,
+                        rule_window_from_utc=edition.window.valid_from_utc,
+                        rule_window_until_utc=edition.window.valid_until_utc,
+                        routing_reason="PADDING",
                     )
                 )
                 pad_cnt += 1
@@ -182,15 +210,17 @@ class BidFramePacker:
         else:
             status = "VALID_FRAME"
 
-        non_pad_payload = [r.to_dict() for r in packed_rows if not r.is_padding]
-        frame_digest = canonical_digest(
-            {
-                "edition_id": edition.edition_id,
-                "config_hash": edition.config_hash,
-                "status_code": status,
-                "rows": non_pad_payload,
-            }
-        )
+        # Frame digest includes per-row rule windows only when a mixed-window batch is routed
+        # per sample, so batch-uniform frames keep their historical digest unchanged.
+        digest_payload: dict[str, object] = {
+            "edition_id": edition.edition_id,
+            "config_hash": edition.config_hash,
+            "status_code": status,
+            "rows": [r.to_dict() for r in packed_rows if not r.is_padding],
+        }
+        if edition_per_sample:
+            digest_payload["edition_per_sample"] = True
+        frame_digest = canonical_digest(digest_payload)
         return AssembledBidFrame(
             request_id=request_id,
             edition_id=edition.edition_id,
@@ -204,4 +234,6 @@ class BidFramePacker:
             rows=tuple(packed_rows),
             frame_digest=frame_digest,
             cache_hit=(self.cache_hits > hits_before and self.cache_misses == 0) or (self.cache_hits - hits_before == valid_cnt and valid_cnt > 0),
+            edition_per_sample=edition_per_sample,
+            routing_summary=routing_summary,
         )
